@@ -92,6 +92,12 @@ export function classifyFile(filename: string, mimeType = ''): FileCategory {
   const ext = getExtension(filename);
   const mime = mimeType.toLowerCase();
 
+  if (
+    ext === 'clave' ||
+    mime === 'application/vnd.prometheus.credential+json'
+  ) {
+    return 'password';
+  }
   if (ext === 'pdf' || mime === 'application/pdf') {
     return 'pdf';
   }
@@ -165,6 +171,7 @@ export function guessMimeType(filename: string, fallback = 'application/octet-st
     flac: 'audio/flac',
     mp4: 'video/mp4',
     webm: 'video/webm',
+    clave: 'application/vnd.prometheus.credential+json',
   };
   return map[ext] || fallback || 'application/octet-stream';
 }
@@ -210,6 +217,8 @@ export function categoryLabelEs(category: FileCategory): string {
       return 'Audio';
     case 'video':
       return 'Video';
+    case 'password':
+      return 'Clave cifrada';
     default:
       return 'Archivo';
   }
@@ -240,6 +249,8 @@ export function filterGalleryFiles(
   return files.filter((file) => {
     // Only show root-level files in main gallery (files placed inside custom Archiveros appear inside that Archivero)
     if (file.folderId !== null) return false;
+    // Password entries live in the dedicated Claves section
+    if (file.category === 'password') return false;
 
     if (filter === 'image' && file.category !== 'image' && file.category !== 'video') {
       return false;

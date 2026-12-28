@@ -1,4 +1,4 @@
-import type { VaultSecurityConfig } from '../types/vault';
+import type { FolderLockConfig, VaultSecurityConfig } from '../types/vault';
 
 const DEFAULT_ITERATIONS = 50_000;
 
@@ -122,15 +122,126 @@ export async function deriveMasterAesKey(
   );
 }
 
+export async function deriveDecoyAesKey(
+  phase1Secret: string,
+  phase2Pin: string,
+  decoyPhase3Key: string,
+  decoySalt: Uint8Array,
+  iterations = DEFAULT_ITERATIONS
+): Promise<CryptoKey> {
+  const subtle = getSubtle();
+  const encoder = new TextEncoder();
+  const combined = encoder.encode(
+    `decoy:p1:${phase1Secret}|p2:${phase2Pin.trim()}|p3:${decoyPhase3Key.trim().toLowerCase()}`
+  );
+
+  const baseKey = await subtle.importKey(
+    'raw',
+    toArrayBuffer(combined),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveKey']
+  );
+
+  return subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: toArrayBuffer(decoySalt),
+      iterations,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    {
+      name: 'AES-GCM',
+      length: 256,
+    },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+export async function createFolderLockConfig(
+  password: string,
+  iterations = DEFAULT_ITERATIONS
+): Promise<{ lock: FolderLockConfig; folderKey: CryptoKey }> {
+  const salt = generateRandomBytes(16);
+  const [verifierB64, folderKey] = await Promise.all([
+    derivePhaseVerifier(password, salt, 'folder_lock', iterations),
+    deriveFolderAesKey(password, salt, iterations),
+  ]);
+  return {
+    lock: {
+      saltB64: bytesToBase64(salt),
+      iterations,
+      verifierB64,
+      updatedAt: Date.now(),
+    },
+    folderKey,
+  };
+}
+
+export async function deriveFolderAesKey(
+  password: string,
+  salt: Uint8Array,
+  iterations = DEFAULT_ITERATIONS
+): Promise<CryptoKey> {
+  const subtle = getSubtle();
+  const encoder = new TextEncoder();
+  const material = encoder.encode(`prometheus:folder:${password}`);
+  const baseKey = await subtle.importKey(
+    'raw',
+    toArrayBuffer(material),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveKey']
+  );
+
+  return subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: toArrayBuffer(salt),
+      iterations,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    {
+      name: 'AES-GCM',
+      length: 256,
+    },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+export async function verifyFolderPassword(
+  lock: FolderLockConfig,
+  candidate: string
+): Promise<boolean> {
+  const salt = base64ToBytes(lock.saltB64);
+  const actualB64 = await derivePhaseVerifier(
+    candidate,
+    salt,
+    'folder_lock',
+    lock.iterations
+  );
+  return constantTimeEqual(base64ToBytes(actualB64), base64ToBytes(lock.verifierB64));
+}
+
 export async function createSecurityConfig(
   phase1Secret: string,
   phase2Pin: string,
   phase3Key: string,
   phase3Prompt: string,
-  iterations = DEFAULT_ITERATIONS
-): Promise<{ config: VaultSecurityConfig; masterKey: CryptoKey }> {
+  iterations = DEFAULT_ITERATIONS,
+  decoyPhase3Key?: string
+): Promise<{
+  config: VaultSecurityConfig;
+  masterKey: CryptoKey;
+  decoyKey?: CryptoKey;
+}> {
   const salt = generateRandomBytes(16);
   const normalizedP3 = phase3Key.trim().toLowerCase();
+  const normalizedDecoy = decoyPhase3Key ? decoyPhase3Key.trim().toLowerCase() : '';
 
   const [phase1HashB64, phase2HashB64, phase3HashB64, masterKey] = await Promise.all([
     derivePhaseVerifier(phase1Secret, salt, 'phase1', iterations),
@@ -138,6 +249,19 @@ export async function createSecurityConfig(
     derivePhaseVerifier(normalizedP3, salt, 'phase3', iterations),
     deriveMasterAesKey(phase1Secret, phase2Pin, normalizedP3, salt, iterations),
   ]);
+
+  let decoySaltB64: string | undefined;
+  let decoyPhase3HashB64: string | undefined;
+  let decoyKey: CryptoKey | undefined;
+
+  if (normalizedDecoy.length >= 3 && normalizedDecoy !== normalizedP3) {
+    const dSalt = generateRandomBytes(16);
+    decoySaltB64 = bytesToBase64(dSalt);
+    [decoyPhase3HashB64, decoyKey] = await Promise.all([
+      derivePhaseVerifier(normalizedDecoy, dSalt, 'decoy_phase3', iterations),
+      deriveDecoyAesKey(phase1Secret, phase2Pin, normalizedDecoy, dSalt, iterations),
+    ]);
+  }
 
   const now = Date.now();
   return {
@@ -149,10 +273,14 @@ export async function createSecurityConfig(
       phase2HashB64,
       phase3HashB64,
       phase3Prompt: phase3Prompt.trim() || 'Palabra clave de resguardo',
+      ...(decoySaltB64 && decoyPhase3HashB64
+        ? { decoySaltB64, decoyPhase3HashB64 }
+        : {}),
       createdAt: now,
       updatedAt: now,
     },
     masterKey,
+    decoyKey,
   };
 }
 
@@ -178,6 +306,40 @@ export async function verifySinglePhase(
     config.iterations
   );
   return constantTimeEqual(base64ToBytes(actualB64), base64ToBytes(expectedB64));
+}
+
+export async function verifyDecoyPhase3(
+  config: VaultSecurityConfig,
+  candidate: string
+): Promise<boolean> {
+  if (!config.decoySaltB64 || !config.decoyPhase3HashB64) {
+    return false;
+  }
+  const salt = base64ToBytes(config.decoySaltB64);
+  const normalized = candidate.trim().toLowerCase();
+  const actualB64 = await derivePhaseVerifier(
+    normalized,
+    salt,
+    'decoy_phase3',
+    config.iterations
+  );
+  return constantTimeEqual(
+    base64ToBytes(actualB64),
+    base64ToBytes(config.decoyPhase3HashB64)
+  );
+}
+
+export async function verifyPhase3Role(
+  config: VaultSecurityConfig,
+  candidate: string
+): Promise<'real' | 'decoy' | 'invalid'> {
+  const [isReal, isDecoy] = await Promise.all([
+    verifySinglePhase(config, 3, candidate),
+    verifyDecoyPhase3(config, candidate),
+  ]);
+  if (isReal) return 'real';
+  if (isDecoy) return 'decoy';
+  return 'invalid';
 }
 
 export async function encryptBytes(

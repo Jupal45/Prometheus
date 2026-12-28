@@ -53,6 +53,32 @@ export async function buildVaultBackupZip(
 
   for (let i = 0; i < manifest.files.length; i++) {
     const file = manifest.files[i];
+    if (file.encryptedWithFolder) {
+      // Try reading only if folder key is currently unlocked in session; otherwise skip cleanly
+      let bytes: Uint8Array | null = null;
+      try {
+        bytes = await readFileBytes(file.id);
+      } catch {
+        bytes = null;
+      }
+      if (!bytes) continue;
+      const safeName = sanitizeZipSegment(file.name) || `archivo_${i + 1}`;
+      const archivePath = `archivos/${String(i + 1).padStart(3, '0')}_${safeName}`;
+      zip.file(archivePath, bytes);
+      backupFiles.push({
+        originalId: file.id,
+        name: file.name,
+        size: file.size,
+        mimeType: file.mimeType,
+        category: file.category,
+        createdAt: file.createdAt,
+        folderId: file.folderId,
+        sha256: file.sha256,
+        archivePath,
+      });
+      continue;
+    }
+
     const bytes = await readFileBytes(file.id);
     const safeName = sanitizeZipSegment(file.name) || `archivo_${i + 1}`;
     const archivePath = `archivos/${String(i + 1).padStart(3, '0')}_${safeName}`;
@@ -70,11 +96,19 @@ export async function buildVaultBackupZip(
     });
   }
 
+  // Strip lock metadata on exported unlocked folders so restored backups can be read safely with the target vault key
+  const sanitizedFolders: VaultFolder[] = manifest.folders.map((folder) => ({
+    id: folder.id,
+    name: folder.name,
+    description: folder.description,
+    createdAt: folder.createdAt,
+  }));
+
   const payload: PrometheusBackupPayload = {
     version: 1,
     app: 'Prometheus',
     exportedAt: Date.now(),
-    folders: manifest.folders,
+    folders: sanitizedFolders,
     playlists: manifest.playlists,
     files: backupFiles,
   };

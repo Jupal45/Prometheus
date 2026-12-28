@@ -14,6 +14,7 @@ import type { VaultManifest, VaultSecurityConfig } from '../types/vault';
 import {
   calculatePasswordStrength,
   DEMO_CREDENTIALS,
+  validateDecoyPhase3Key,
   validatePhase1Password,
   validatePhase2Pin,
   validatePhase3Key,
@@ -33,6 +34,7 @@ interface AuthGateProps {
     key: CryptoKey;
     manifest: VaultManifest;
     config: VaultSecurityConfig;
+    isDecoy: boolean;
   }) => void;
   onVaultReset: () => void;
 }
@@ -49,6 +51,7 @@ export function AuthGate({
   const [phase1Confirm, setPhase1Confirm] = useState('');
   const [phase2Pin, setPhase2Pin] = useState('');
   const [phase3Key, setPhase3Key] = useState('');
+  const [decoyPhase3Key, setDecoyPhase3Key] = useState('');
   const [phase3Prompt, setPhase3Prompt] = useState(
     'Palabra o recuerdo personal'
   );
@@ -138,11 +141,18 @@ export function AuthGate({
     setIsBusy(true);
     try {
       if (isSetup) {
+        const decoyCheck = validateDecoyPhase3Key(phase3Key, decoyPhase3Key);
+        if (!decoyCheck.valid) {
+          setError(decoyCheck.error ?? 'Clave alternativa inválida.');
+          setIsBusy(false);
+          return;
+        }
         const result = await createNewVault({
           phase1Password,
           phase2Pin,
           phase3Key,
           phase3Prompt,
+          decoyPhase3Key: decoyPhase3Key.trim() || undefined,
           seedStarterContent,
         });
         onUnlockSuccess(result);
@@ -530,10 +540,33 @@ export function AuthGate({
               </div>
 
               {isSetup && (
-                <p className="text-xs text-slate-400">
-                  Tu casillero se creará vacío y listo para que importes tus
-                  propios archivos privados.
-                </p>
+                <>
+                  <div>
+                    <label
+                      htmlFor="phase3-decoy-key"
+                      className="mb-1.5 block text-xs font-medium text-slate-200"
+                    >
+                      Clave extra alternativa (opcional)
+                    </label>
+                    <input
+                      id="phase3-decoy-key"
+                      type={showPassword ? 'text' : 'password'}
+                      value={decoyPhase3Key}
+                      onChange={(e) => {
+                        setError(null);
+                        setDecoyPhase3Key(e.target.value);
+                      }}
+                      placeholder="Abre un casillero paralelo con notas cotidianas"
+                      className="w-full rounded-xl border border-white/15 bg-slate-950/60 px-4 py-2.5 text-sm text-white placeholder:text-slate-400 focus:border-sky-400 focus:outline-none focus:ring-2 focus:ring-sky-400/25"
+                    />
+                    <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
+                      Si alguien ingresa esta clave en lugar de la tuya, accederá a un casillero separado lleno de cosas sin importancia.
+                    </p>
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    Tu casillero principal se creará vacío y listo para tus archivos privados.
+                  </p>
+                </>
               )}
 
               <div className="flex items-center gap-3 pt-2">

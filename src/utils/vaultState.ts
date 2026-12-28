@@ -44,6 +44,39 @@ export function validatePhase3Key(phrase: string): PhaseValidationResult {
   return { valid: true };
 }
 
+export function validateDecoyPhase3Key(
+  realKey: string,
+  decoyKey: string
+): PhaseValidationResult {
+  const cleanedDecoy = decoyKey.trim().toLowerCase();
+  if (!cleanedDecoy) {
+    return { valid: true }; // Optional
+  }
+  if (cleanedDecoy.length < 3) {
+    return {
+      valid: false,
+      error: 'La llave alternativa debe tener al menos 3 caracteres.',
+    };
+  }
+  if (cleanedDecoy === realKey.trim().toLowerCase()) {
+    return {
+      valid: false,
+      error: 'La llave alternativa debe ser diferente a tu llave personal principal.',
+    };
+  }
+  return { valid: true };
+}
+
+export function validateFolderPassword(password: string): PhaseValidationResult {
+  if (!password || password.length < 4) {
+    return {
+      valid: false,
+      error: 'La contraseña del archivero debe tener al menos 4 caracteres.',
+    };
+  }
+  return { valid: true };
+}
+
 export function calculatePasswordStrength(password: string): {
   score: 0 | 1 | 2 | 3 | 4;
   label: string;

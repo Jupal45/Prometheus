@@ -9,23 +9,49 @@ import {
 import { Upload } from 'lucide-react';
 import type {
   AppSection,
+  AppearancePreferences,
   GalleryFilter,
   MusicPlaylist,
+  PasswordEntryItem,
+  PasswordEntryPayload,
+  SettingsTab,
   VaultFileMeta,
   VaultFolder,
   VaultManifest,
   VaultSecurityConfig,
 } from './types/vault';
+import {
+  applyAppearanceToDocument,
+  loadAppearancePreferences,
+  saveAppearancePreferences,
+} from './utils/appearance';
+import {
+  base64ToBytes,
+  createFolderLockConfig,
+  createSecurityConfig,
+  deriveFolderAesKey,
+  verifyFolderPassword,
+} from './utils/crypto';
 import { isZipArchive } from './utils/fileClassification';
 import { buildVaultBackupZip, parseVaultBackupZip } from './utils/backup';
+import {
+  CREDENTIAL_MIME,
+  decodePasswordPayload,
+  encodePasswordPayload,
+  sanitizeCredentialFilename,
+} from './utils/passwordEntries';
 import { getNextTrackIndex } from './utils/vaultState';
 import {
-  createNewVault,
+  clearDecoyKeyInConfig,
   createOrUnlockDemoVault,
   getSecurityConfig,
   readDecryptedFile,
+  reEncryptFileWithKey,
   removeEncryptedFile,
+  saveDecoyManifest,
   saveManifest,
+  saveSecurityConfig,
+  setDecoyKeyInConfig,
   storeEncryptedFile,
   wipeEntireVault,
 } from './utils/vaultStorage';
@@ -49,10 +75,22 @@ import {
 } from './components/MusicPlaylistView';
 import { MiniAudioPlayer } from './components/MiniAudioPlayer';
 import { SecurityView } from './components/SecurityView';
+import { AppearanceView } from './components/AppearanceView';
+import { PasswordsView } from './components/PasswordsView';
+import {
+  FolderLockModal,
+  type FolderLockModalMode,
+} from './components/FolderLockModal';
 
 type OpenArchiveState =
   | { kind: 'zip'; file: VaultFileMeta; bytes: Uint8Array }
   | { kind: 'folder'; folder: VaultFolder };
+
+interface FolderLockModalState {
+  mode: FolderLockModalMode;
+  folder: VaultFolder;
+  openAfter?: boolean;
+}
 
 export default function App() {
   const [initializing, setInitializing] = useState(true);
@@ -60,14 +98,30 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     return params.get('autostart') !== '1';
   });
+  const [appearance, setAppearance] = useState<AppearancePreferences>(() => {
+    const loaded = loadAppearancePreferences();
+    applyAppearanceToDocument(loaded);
+    return loaded;
+  });
   const [securityConfig, setSecurityConfig] =
     useState<VaultSecurityConfig | null>(null);
   const [masterKey, setMasterKey] = useState<CryptoKey | null>(null);
+  const [isDecoySession, setIsDecoySession] = useState(false);
   const [manifest, setManifest] = useState<VaultManifest | null>(null);
 
   const [activeSection, setActiveSection] = useState<AppSection>('gallery');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('security');
   const [galleryFilter, setGalleryFilter] = useState<GalleryFilter>('all');
   const [openArchive, setOpenArchive] = useState<OpenArchiveState | null>(null);
+
+  const [unlockedFolderKeys, setUnlockedFolderKeys] = useState<
+    Record<string, CryptoKey>
+  >({});
+  const [folderLockModal, setFolderLockModal] =
+    useState<FolderLockModalState | null>(null);
+
+  const [passwordEntries, setPasswordEntries] = useState<PasswordEntryItem[]>([]);
+  const [passwordsLoading, setPasswordsLoading] = useState(false);
 
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const thumbnailsRef = useRef<Record<string, string>>({});
@@ -150,22 +204,58 @@ export default function App() {
     };
   }, []);
 
-  // Decrypt image thumbnails lazily when manifest or key changes
+  // Sync appearance preferences to document root and localStorage
+  useEffect(() => {
+    applyAppearanceToDocument(appearance);
+    saveAppearancePreferences(appearance);
+  }, [appearance]);
+
+  const persistManifest = useCallback(
+    async (key: CryptoKey, nextManifest: VaultManifest) => {
+      if (isDecoySession) {
+        await saveDecoyManifest(key, nextManifest);
+      } else {
+        await saveManifest(key, nextManifest);
+      }
+    },
+    [isDecoySession]
+  );
+
+  const getKeyForFile = useCallback(
+    (file: VaultFileMeta): CryptoKey | null => {
+      if (file.encryptedWithFolder && file.folderId) {
+        return unlockedFolderKeys[file.folderId] ?? null;
+      }
+      return masterKey;
+    },
+    [masterKey, unlockedFolderKeys]
+  );
+
+  const unlockedFolderIds = useMemo(
+    () => new Set(Object.keys(unlockedFolderKeys)),
+    [unlockedFolderKeys]
+  );
+
+  // Decrypt image thumbnails lazily when manifest, masterKey, or unlocked folder keys change
   useEffect(() => {
     if (!masterKey || !manifest) return;
     let cancelled = false;
 
     async function decryptMissingThumbnails() {
       if (!masterKey || !manifest) return;
-      const imageFiles = manifest.files.filter((f) => f.category === 'image');
+      const mediaFiles = manifest.files.filter(
+        (f) => f.category === 'image' || f.category === 'video'
+      );
       const nextMap: Record<string, string> = { ...thumbnailsRef.current };
       let updated = false;
 
-      for (const file of imageFiles) {
+      for (const file of mediaFiles) {
         if (cancelled) return;
         if (nextMap[file.id]) continue;
+        const fileKey = getKeyForFile(file);
+        if (!fileKey) continue; // Skip locked folder media until unlocked
         try {
-          const bytes = await readDecryptedFile(masterKey, file.id);
+          const bytes = await readDecryptedFile(fileKey, file.id);
           if (cancelled) return;
           const copy = new Uint8Array(bytes.byteLength);
           copy.set(bytes);
@@ -188,7 +278,47 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [masterKey, manifest]);
+  }, [getKeyForFile, manifest, masterKey]);
+
+  // Decrypt password entries when viewing Claves
+  useEffect(() => {
+    if (!masterKey || !manifest || activeSection !== 'passwords') return;
+    let cancelled = false;
+
+    async function loadPasswords() {
+      if (!masterKey || !manifest) return;
+      setPasswordsLoading(true);
+      try {
+        const metas = manifest.files.filter((f) => f.category === 'password');
+        const next: PasswordEntryItem[] = [];
+        for (const meta of metas) {
+          if (cancelled) return;
+          try {
+            const bytes = await readDecryptedFile(masterKey, meta.id);
+            const payload = decodePasswordPayload(bytes);
+            next.push({
+              ...payload,
+              fileId: meta.id,
+              createdAt: meta.createdAt,
+              sha256: meta.sha256,
+            });
+          } catch {
+            // Skip unreadable entry
+          }
+        }
+        next.sort((a, b) => b.updatedAt - a.updatedAt);
+        if (!cancelled) setPasswordEntries(next);
+      } finally {
+        if (!cancelled) setPasswordsLoading(false);
+      }
+    }
+
+    void loadPasswords();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection, manifest, masterKey]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -210,8 +340,12 @@ export default function App() {
     setFullscreenImages([]);
     setDocTarget(null);
     setOpenArchive(null);
+    setFolderLockModal(null);
+    setUnlockedFolderKeys({});
+    setPasswordEntries([]);
     setActiveSection('gallery');
     setGalleryFilter('all');
+    setIsDecoySession(false);
     revokeAllThumbnails();
     setMasterKey(null);
     setManifest(null);
@@ -302,34 +436,49 @@ export default function App() {
   const handleOpenVaultFile = useCallback(
     async (file: VaultFileMeta) => {
       if (!masterKey || !manifest) return;
+      const fileKey = getKeyForFile(file);
+      if (!fileKey) {
+        const folder = manifest.folders.find((fl) => fl.id === file.folderId);
+        if (folder?.lock) {
+          setFolderLockModal({ mode: 'unlock', folder });
+        }
+        return;
+      }
 
-      // 1. Photos -> edge-to-edge full screen gallery
-      if (file.category === 'image') {
+      // 1. Photos & Videos -> edge-to-edge full screen gallery
+      if (file.category === 'image' || file.category === 'video') {
+        const isMedia = (f: VaultFileMeta) =>
+          f.category === 'image' || f.category === 'video';
         const scopeFiles =
           openArchive?.kind === 'folder'
             ? manifest.files.filter(
-                (f) => f.folderId === openArchive.folder.id && f.category === 'image'
+                (f) => f.folderId === openArchive.folder.id && isMedia(f)
               )
-            : manifest.files.filter(
-                (f) => f.folderId === null && f.category === 'image'
-              );
+            : manifest.files.filter((f) => f.folderId === null && isMedia(f));
 
         const items: FullscreenImageItem[] = [];
         let startIdx = 0;
-        for (const img of scopeFiles) {
-          let url = thumbnailsRef.current[img.id];
+        for (const media of scopeFiles) {
+          let url = thumbnailsRef.current[media.id];
           if (!url) {
-            const bytes = await readDecryptedFile(masterKey, img.id);
+            const mediaKey = getKeyForFile(media);
+            if (!mediaKey) continue;
+            const bytes = await readDecryptedFile(mediaKey, media.id);
             const copy = new Uint8Array(bytes.byteLength);
             copy.set(bytes);
             url = URL.createObjectURL(
-              new Blob([copy.buffer], { type: img.mimeType })
+              new Blob([copy.buffer], { type: media.mimeType })
             );
-            thumbnailsRef.current[img.id] = url;
+            thumbnailsRef.current[media.id] = url;
             setThumbnails({ ...thumbnailsRef.current });
           }
-          if (img.id === file.id) startIdx = items.length;
-          items.push({ id: img.id, name: img.name, url });
+          if (media.id === file.id) startIdx = items.length;
+          items.push({
+            id: media.id,
+            name: media.name,
+            url,
+            kind: media.category === 'video' ? 'video' : 'image',
+          });
         }
         setFullscreenImages(items);
         setFullscreenIndex(startIdx);
@@ -338,7 +487,7 @@ export default function App() {
 
       // 2. ZIP / Archive -> exclusively display files inside it
       if (file.category === 'archive' && isZipArchive(file.name, file.mimeType)) {
-        const bytes = await readDecryptedFile(masterKey, file.id);
+        const bytes = await readDecryptedFile(fileKey, file.id);
         setOpenArchive({ kind: 'zip', file, bytes });
         return;
       }
@@ -349,8 +498,15 @@ export default function App() {
         return;
       }
 
-      // 4. PDF, Document, Video, or any other arbitrary format -> clean modal viewer
-      const bytes = await readDecryptedFile(masterKey, file.id);
+      // 4. Encrypted password files open inside Claves section
+      if (file.category === 'password') {
+        setOpenArchive(null);
+        setActiveSection('passwords');
+        return;
+      }
+
+      // 5. PDF, Document, Video, or any other arbitrary format -> clean modal viewer
+      const bytes = await readDecryptedFile(fileKey, file.id);
       setDocTarget({
         name: file.name,
         mimeType: file.mimeType,
@@ -360,7 +516,7 @@ export default function App() {
         bytes,
       });
     },
-    [manifest, masterKey, openArchive, playVaultAudioFile]
+    [getKeyForFile, manifest, masterKey, openArchive, playVaultAudioFile]
   );
 
   // Import files (any format)
@@ -374,6 +530,22 @@ export default function App() {
       const targetPlaylistId = pendingImportTargetRef.current.playlistId;
       pendingImportTargetRef.current = { folderId: null, playlistId: null };
 
+      const targetFolder = targetFolderId
+        ? manifest.folders.find((fl) => fl.id === targetFolderId)
+        : undefined;
+      const folderKey =
+        targetFolder?.lock && targetFolderId
+          ? unlockedFolderKeys[targetFolderId]
+          : undefined;
+
+      if (targetFolder?.lock && !folderKey) {
+        setFolderLockModal({ mode: 'unlock', folder: targetFolder });
+        return;
+      }
+
+      const encryptionKey = folderKey ?? masterKey;
+      const encryptWithFolder = Boolean(folderKey);
+
       setIsImporting(true);
       setImportNotice(null);
       try {
@@ -382,11 +554,12 @@ export default function App() {
           const buf = await f.arrayBuffer();
           const bytes = new Uint8Array(buf);
           const meta = await storeEncryptedFile(
-            masterKey,
+            encryptionKey,
             f.name,
             bytes,
             f.type || 'application/octet-stream',
-            targetFolderId
+            targetFolderId,
+            encryptWithFolder ? { encryptedWithFolder: true } : undefined
           );
           addedMeta.push(meta);
         }
@@ -411,7 +584,7 @@ export default function App() {
           files: [...addedMeta, ...manifest.files],
           playlists: nextPlaylists,
         };
-        await saveManifest(masterKey, nextManifest);
+        await persistManifest(masterKey, nextManifest);
         setManifest(nextManifest);
 
         if (targetPlaylistId && addedAudioIds.length === 0) {
@@ -431,7 +604,7 @@ export default function App() {
         setIsImporting(false);
       }
     },
-    [manifest, masterKey]
+    [manifest, masterKey, persistManifest, unlockedFolderKeys]
   );
 
   function triggerFilePicker(options?: {
@@ -455,7 +628,7 @@ export default function App() {
   async function handleCreateFolder(name: string) {
     if (!masterKey || !manifest) return;
     const newFolder: VaultFolder = {
-      id: globalThis.crypto.randomUUID(),
+      id: `${isDecoySession ? 'decoy_folder_' : ''}${globalThis.crypto.randomUUID()}`,
       name,
       description: 'Archivero privado cifrado',
       createdAt: Date.now(),
@@ -464,7 +637,183 @@ export default function App() {
       ...manifest,
       folders: [newFolder, ...manifest.folders],
     };
-    await saveManifest(masterKey, nextManifest);
+    await persistManifest(masterKey, nextManifest);
+    setManifest(nextManifest);
+  }
+
+  function handleOpenFolder(folder: VaultFolder) {
+    if (folder.lock && !unlockedFolderKeys[folder.id]) {
+      setFolderLockModal({ mode: 'unlock', folder, openAfter: true });
+      return;
+    }
+    setOpenArchive({ kind: 'folder', folder });
+  }
+
+  function handleLockFolderNow(folder: VaultFolder) {
+    setUnlockedFolderKeys((prev) => {
+      const next = { ...prev };
+      delete next[folder.id];
+      return next;
+    });
+    // Revoke decrypted thumbnails belonging to that folder
+    if (manifest) {
+      const nextThumbs = { ...thumbnailsRef.current };
+      let changed = false;
+      for (const f of manifest.files) {
+        if (f.folderId === folder.id && nextThumbs[f.id]) {
+          URL.revokeObjectURL(nextThumbs[f.id]);
+          delete nextThumbs[f.id];
+          changed = true;
+        }
+      }
+      if (changed) {
+        thumbnailsRef.current = nextThumbs;
+        setThumbnails({ ...nextThumbs });
+      }
+    }
+    if (openArchive?.kind === 'folder' && openArchive.folder.id === folder.id) {
+      setOpenArchive(null);
+    }
+    setImportNotice(`Archivero «${folder.name}» bloqueado nuevamente.`);
+  }
+
+  async function handleFolderLockConfirm(password: string) {
+    if (!masterKey || !manifest || !folderLockModal) return;
+    const { mode, folder, openAfter } = folderLockModal;
+
+    if (mode === 'unlock') {
+      if (!folder.lock) return;
+      const valid = await verifyFolderPassword(folder.lock, password);
+      if (!valid) throw new Error('Contraseña incorrecta para este archivero.');
+      const salt = base64ToBytes(folder.lock.saltB64);
+      const folderKey = await deriveFolderAesKey(password, salt, folder.lock.iterations);
+      setUnlockedFolderKeys((prev) => ({ ...prev, [folder.id]: folderKey }));
+      if (openAfter) {
+        setOpenArchive({ kind: 'folder', folder });
+      }
+      return;
+    }
+
+    if (mode === 'enable') {
+      const { lock, folderKey } = await createFolderLockConfig(password);
+      const insideFiles = manifest.files.filter((f) => f.folderId === folder.id);
+      for (const f of insideFiles) {
+        if (!f.encryptedWithFolder) {
+          await reEncryptFileWithKey(f.id, masterKey, folderKey);
+        }
+      }
+      const updatedFolder: VaultFolder = { ...folder, lock };
+      const nextManifest: VaultManifest = {
+        ...manifest,
+        folders: manifest.folders.map((fl) => (fl.id === folder.id ? updatedFolder : fl)),
+        files: manifest.files.map((f) =>
+          f.folderId === folder.id ? { ...f, encryptedWithFolder: true } : f
+        ),
+      };
+      await persistManifest(masterKey, nextManifest);
+      setManifest(nextManifest);
+      setUnlockedFolderKeys((prev) => ({ ...prev, [folder.id]: folderKey }));
+      if (openArchive?.kind === 'folder' && openArchive.folder.id === folder.id) {
+        setOpenArchive({ kind: 'folder', folder: updatedFolder });
+      }
+      setImportNotice(`Cifrado con contraseña activado en «${folder.name}».`);
+      return;
+    }
+
+    // mode === 'disable'
+    if (!folder.lock) return;
+    const valid = await verifyFolderPassword(folder.lock, password);
+    if (!valid) throw new Error('Contraseña incorrecta. No se pudo desactivar el cifrado.');
+    const salt = base64ToBytes(folder.lock.saltB64);
+    const folderKey = await deriveFolderAesKey(password, salt, folder.lock.iterations);
+    const insideFiles = manifest.files.filter((f) => f.folderId === folder.id);
+    for (const f of insideFiles) {
+      if (f.encryptedWithFolder) {
+        await reEncryptFileWithKey(f.id, folderKey, masterKey);
+      }
+    }
+    const { lock: _removed, ...restFolder } = folder;
+    const updatedFolder: VaultFolder = { ...restFolder };
+    const nextManifest: VaultManifest = {
+      ...manifest,
+      folders: manifest.folders.map((fl) => (fl.id === folder.id ? updatedFolder : fl)),
+      files: manifest.files.map((f) =>
+        f.folderId === folder.id ? { ...f, encryptedWithFolder: undefined } : f
+      ),
+    };
+    await persistManifest(masterKey, nextManifest);
+    setManifest(nextManifest);
+    setUnlockedFolderKeys((prev) => {
+      const next = { ...prev };
+      delete next[folder.id];
+      return next;
+    });
+    if (openArchive?.kind === 'folder' && openArchive.folder.id === folder.id) {
+      setOpenArchive({ kind: 'folder', folder: updatedFolder });
+    }
+    setImportNotice(`Contraseña desactivada en «${folder.name}».`);
+  }
+
+  async function handleSavePasswordEntry(
+    payload: PasswordEntryPayload,
+    existingFileId?: string
+  ) {
+    if (!masterKey || !manifest) return;
+    const bytes = encodePasswordPayload(payload);
+    const meta = await storeEncryptedFile(
+      masterKey,
+      sanitizeCredentialFilename(payload.title),
+      bytes,
+      CREDENTIAL_MIME,
+      null,
+      isDecoySession ? { idPrefix: 'decoy_' } : undefined
+    );
+
+    if (existingFileId) {
+      await removeEncryptedFile(existingFileId);
+    }
+
+    const nextManifest: VaultManifest = {
+      ...manifest,
+      files: [
+        meta,
+        ...manifest.files.filter((f) => f.id !== existingFileId),
+      ],
+    };
+    await persistManifest(masterKey, nextManifest);
+    setManifest(nextManifest);
+  }
+
+  async function handleDeletePasswordEntry(fileId: string) {
+    if (!masterKey || !manifest) return;
+    await removeEncryptedFile(fileId);
+    const nextManifest: VaultManifest = {
+      ...manifest,
+      files: manifest.files.filter((f) => f.id !== fileId),
+    };
+    await persistManifest(masterKey, nextManifest);
+    setManifest(nextManifest);
+  }
+
+  async function handleImportPasswordEntries(payloads: PasswordEntryPayload[]) {
+    if (!masterKey || !manifest || payloads.length === 0) return;
+    const added: VaultFileMeta[] = [];
+    for (const payload of payloads) {
+      const meta = await storeEncryptedFile(
+        masterKey,
+        sanitizeCredentialFilename(payload.title),
+        encodePasswordPayload(payload),
+        CREDENTIAL_MIME,
+        null,
+        isDecoySession ? { idPrefix: 'decoy_' } : undefined
+      );
+      added.push(meta);
+    }
+    const nextManifest: VaultManifest = {
+      ...manifest,
+      files: [...added, ...manifest.files],
+    };
+    await persistManifest(masterKey, nextManifest);
     setManifest(nextManifest);
   }
 
@@ -490,7 +839,7 @@ export default function App() {
         trackIds: pl.trackIds.filter((tid) => tid !== file.id),
       })),
     };
-    await saveManifest(masterKey, nextManifest);
+    await persistManifest(masterKey, nextManifest);
     setManifest(nextManifest);
   }
 
@@ -500,12 +849,17 @@ export default function App() {
     for (const f of insideFiles) {
       await removeEncryptedFile(f.id);
     }
+    setUnlockedFolderKeys((prev) => {
+      const next = { ...prev };
+      delete next[folder.id];
+      return next;
+    });
     const nextManifest: VaultManifest = {
       ...manifest,
       folders: manifest.folders.filter((fl) => fl.id !== folder.id),
       files: manifest.files.filter((f) => f.folderId !== folder.id),
     };
-    await saveManifest(masterKey, nextManifest);
+    await persistManifest(masterKey, nextManifest);
     setManifest(nextManifest);
     if (openArchive?.kind === 'folder' && openArchive.folder.id === folder.id) {
       setOpenArchive(null);
@@ -524,7 +878,7 @@ export default function App() {
       ...manifest,
       playlists: [...manifest.playlists, newPl],
     };
-    await saveManifest(masterKey, nextManifest);
+    await persistManifest(masterKey, nextManifest);
     setManifest(nextManifest);
     setActivePlaylistId(newPl.id);
   }
@@ -536,7 +890,7 @@ export default function App() {
       ...manifest,
       playlists: remaining,
     };
-    await saveManifest(masterKey, nextManifest);
+    await persistManifest(masterKey, nextManifest);
     setManifest(nextManifest);
     if (activePlaylistId === playlistId) {
       setActivePlaylistId(remaining[0]?.id || '');
@@ -559,7 +913,7 @@ export default function App() {
       ...manifest,
       playlists: nextPlaylists,
     };
-    await saveManifest(masterKey, nextManifest);
+    await persistManifest(masterKey, nextManifest);
     setManifest(nextManifest);
   }
 
@@ -571,59 +925,35 @@ export default function App() {
   }) {
     if (!masterKey || !manifest) return;
     // Decrypt all existing files in memory before re-encrypting under new 3-phase key
-    const decryptedFiles: { meta: VaultFileMeta; bytes: Uint8Array }[] = [];
+    const { config: freshConfig, masterKey: freshKey } = await createSecurityConfig(
+      params.phase1Password,
+      params.phase2Pin,
+      params.phase3Key,
+      params.phase3Prompt
+    );
+
+    // Re-encrypt only files protected by the master key; leave folder-locked blobs untouched
     for (const file of manifest.files) {
-      const bytes = await readDecryptedFile(masterKey, file.id);
-      decryptedFiles.push({ meta: file, bytes });
+      if (file.encryptedWithFolder) continue;
+      await reEncryptFileWithKey(file.id, masterKey, freshKey);
     }
 
-    const savedFolders = manifest.folders;
-    const savedPlaylists = manifest.playlists;
-
-    await wipeEntireVault();
-    const fresh = await createNewVault({
-      phase1Password: params.phase1Password,
-      phase2Pin: params.phase2Pin,
-      phase3Key: params.phase3Key,
-      phase3Prompt: params.phase3Prompt,
-      seedStarterContent: false,
-    });
-
-    const newFiles: VaultFileMeta[] = [];
-    const oldToNewId: Record<string, string> = {};
-    for (const item of decryptedFiles) {
-      const stored = await storeEncryptedFile(
-        fresh.key,
-        item.meta.name,
-        item.bytes,
-        item.meta.mimeType,
-        item.meta.folderId
-      );
-      oldToNewId[item.meta.id] = stored.id;
-      newFiles.push(stored);
-    }
-
-    const updatedManifest: VaultManifest = {
-      version: 1,
-      files: newFiles,
-      folders: savedFolders,
-      playlists: savedPlaylists.map((pl) => ({
-        ...pl,
-        trackIds: pl.trackIds.map((id) => oldToNewId[id] || id),
-      })),
-    };
-
-    await saveManifest(fresh.key, updatedManifest);
-    setSecurityConfig(fresh.config);
-    setMasterKey(fresh.key);
-    setManifest(updatedManifest);
+    await saveSecurityConfig(freshConfig);
+    await persistManifest(freshKey, manifest);
+    setSecurityConfig(freshConfig);
+    setMasterKey(freshKey);
   }
 
   async function handleExportBackup() {
     if (!masterKey || !manifest) return;
-    const zipBytes = await buildVaultBackupZip(manifest, (fileId) =>
-      readDecryptedFile(masterKey, fileId)
-    );
+    const zipBytes = await buildVaultBackupZip(manifest, (fileId) => {
+      const meta = manifest.files.find((f) => f.id === fileId);
+      const key = meta ? getKeyForFile(meta) : masterKey;
+      if (!key) {
+        return Promise.reject(new Error('Carpeta bloqueada'));
+      }
+      return readDecryptedFile(key, fileId);
+    });
     const copy = new Uint8Array(zipBytes.byteLength);
     copy.set(zipBytes);
     const blob = new Blob([copy.buffer], { type: 'application/zip' });
@@ -702,9 +1032,23 @@ export default function App() {
       playlists: mergedPlaylists,
     };
 
-    await saveManifest(masterKey, nextManifest);
+    await persistManifest(masterKey, nextManifest);
     setManifest(nextManifest);
     return restoredMetas.length;
+  }
+
+  async function handleSetDecoyKey(params: {
+    phase1Password: string;
+    phase2Pin: string;
+    decoyPhase3Key: string;
+  }) {
+    const updated = await setDecoyKeyInConfig(params);
+    setSecurityConfig(updated);
+  }
+
+  async function handleClearDecoyKey() {
+    const updated = await clearDecoyKeyInConfig();
+    setSecurityConfig(updated);
   }
 
   async function handleWipeAndReset() {
@@ -730,7 +1074,7 @@ export default function App() {
   if (showSplash || initializing) {
     return (
       <>
-        <LiquidGlassBackground />
+        <LiquidGlassBackground prefs={appearance} />
         <IntroSplash />
       </>
     );
@@ -740,18 +1084,25 @@ export default function App() {
   if (!masterKey || !manifest) {
     return (
       <>
-        <LiquidGlassBackground />
+        <LiquidGlassBackground prefs={appearance} />
         <AuthGate
           existingConfig={securityConfig}
-          onUnlockSuccess={({ key, manifest: unlockedManifest, config }) => {
+          onUnlockSuccess={({
+            key,
+            manifest: unlockedManifest,
+            config,
+            isDecoy,
+          }) => {
             setSecurityConfig(config);
             setMasterKey(key);
+            setIsDecoySession(isDecoy);
             setManifest(unlockedManifest);
             setActivePlaylistId(unlockedManifest.playlists[0]?.id || '');
           }}
           onVaultReset={() => {
             setSecurityConfig(null);
             setMasterKey(null);
+            setIsDecoySession(false);
             setManifest(null);
           }}
         />
@@ -761,7 +1112,7 @@ export default function App() {
 
   return (
     <>
-      <LiquidGlassBackground />
+      <LiquidGlassBackground prefs={appearance} />
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -771,7 +1122,7 @@ export default function App() {
           if (e.currentTarget === e.target) setIsDraggingOver(false);
         }}
         onDrop={handleDrop}
-        className="relative z-10 min-h-screen text-slate-100"
+        className="relative z-10 min-h-screen text-slate-900 dark:text-slate-100"
       >
 
       {/* Hidden universal file input accepting ANY file format */}
@@ -823,7 +1174,7 @@ export default function App() {
       {/* Subtle import confirmation toast */}
       {(importNotice || isImporting) && (
         <div className="mx-auto max-w-7xl px-4 pt-4 sm:px-8">
-          <div className="liquid-glass-subtle flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-xs text-slate-200">
+          <div className="liquid-glass-subtle flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-xs font-medium text-slate-800 dark:text-slate-200">
             <span>
               {isImporting
                 ? 'Cifrando y guardando archivos en tu casillero...'
@@ -833,7 +1184,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setImportNotice(null)}
-                className="text-slate-400 hover:text-white font-medium"
+                className="text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white font-medium cursor-pointer"
               >
                 Ocultar
               </button>
@@ -868,6 +1219,21 @@ export default function App() {
             onOpenVaultFile={handleOpenVaultFile}
             onImportIntoFolder={(folderId) => triggerFilePicker({ folderId })}
             onDeleteVaultFile={handleDeleteFile}
+            onToggleFolderLock={(folder) =>
+              setFolderLockModal({
+                mode: folder.lock ? 'disable' : 'enable',
+                folder,
+              })
+            }
+            onLockFolderNow={handleLockFolderNow}
+          />
+        ) : activeSection === 'passwords' ? (
+          <PasswordsView
+            entries={passwordEntries}
+            loading={passwordsLoading}
+            onSaveEntry={handleSavePasswordEntry}
+            onDeleteEntry={handleDeletePasswordEntry}
+            onImportEntries={handleImportPasswordEntries}
           />
         ) : activeSection === 'music' ? (
           <MusicPlaylistView
@@ -914,27 +1280,82 @@ export default function App() {
             }
             onDeleteAudioFile={handleDeleteFile}
           />
-        ) : activeSection === 'security' && securityConfig ? (
-          <SecurityView
-            manifest={manifest}
-            config={securityConfig}
-            onLockVault={handleLockVault}
-            onExportBackup={handleExportBackup}
-            onRestoreBackup={handleRestoreBackup}
-            onUpdateCredentials={handleUpdateCredentials}
-            onWipeVault={handleWipeAndReset}
-          />
+        ) : activeSection === 'settings' && securityConfig ? (
+          <div className="mx-auto max-w-4xl px-4 py-8 sm:px-8 pb-28">
+            <div className="mb-6 flex items-center justify-between gap-4">
+              <div className="liquid-glass-pill-bar inline-flex items-center gap-1 rounded-xl p-1">
+                <button
+                  type="button"
+                  onClick={() => setSettingsTab('security')}
+                  className={`rounded-lg px-4 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    settingsTab === 'security'
+                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                >
+                  Seguridad
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsTab('appearance')}
+                  className={`rounded-lg px-4 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    settingsTab === 'appearance'
+                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-950 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                >
+                  Apariencia
+                </button>
+              </div>
+            </div>
+
+            {settingsTab === 'security' ? (
+              <SecurityView
+                manifest={manifest}
+                config={securityConfig}
+                isDecoySession={isDecoySession}
+                onLockVault={handleLockVault}
+                onExportBackup={handleExportBackup}
+                onRestoreBackup={handleRestoreBackup}
+                onUpdateCredentials={handleUpdateCredentials}
+                onSetDecoyKey={!isDecoySession ? handleSetDecoyKey : undefined}
+                onClearDecoyKey={!isDecoySession ? handleClearDecoyKey : undefined}
+                onWipeVault={handleWipeAndReset}
+              />
+            ) : (
+              <div className="liquid-glass rounded-3xl p-6 sm:p-8">
+                <div className="mb-6">
+                  <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
+                    Apariencia e interfaz
+                  </h1>
+                  <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+                    Personaliza el fondo de pantalla, el tema y el estilo de cristal de Prometheus.
+                  </p>
+                </div>
+                <AppearanceView
+                  prefs={appearance}
+                  onChange={setAppearance}
+                />
+              </div>
+            )}
+          </div>
         ) : (
           <GalleryGrid
             files={manifest.files}
             folders={manifest.folders}
             decryptedThumbnails={thumbnails}
+            unlockedFolderIds={unlockedFolderIds}
+            galleryDensity={appearance.galleryDensity}
             activeFilter={galleryFilter}
             archivesOnlySection={activeSection === 'archives'}
             onChangeFilter={setGalleryFilter}
             onOpenFile={handleOpenVaultFile}
-            onOpenFolder={(folder) =>
-              setOpenArchive({ kind: 'folder', folder })
+            onOpenFolder={handleOpenFolder}
+            onRequestToggleFolderLock={(folder) =>
+              setFolderLockModal({
+                mode: folder.lock ? 'disable' : 'enable',
+                folder,
+              })
             }
             onCreateFolder={handleCreateFolder}
             onDeleteFile={handleDeleteFile}
@@ -1023,6 +1444,16 @@ export default function App() {
             setCurrentTrack(null);
             setIsPlaying(false);
           }}
+        />
+      )}
+
+      {/* Per-folder AES-256-GCM lock / unlock modal */}
+      {folderLockModal && (
+        <FolderLockModal
+          mode={folderLockModal.mode}
+          folder={folderLockModal.folder}
+          onClose={() => setFolderLockModal(null)}
+          onConfirm={handleFolderLockConfirm}
         />
       )}
       </div>
